@@ -1,0 +1,14 @@
+# Stable terminal aliases. Edit the model IDs and effort here for all modes.
+parallel_questions = 3
+
+[luna]
+model = "gpt-6-luna"
+effort = "low"
+
+[sol]
+model = "gpt-6.2-sol"
+effort = "medium"
+
+[astra]
+model = "gpt-6.3-astra"
+effort = "medium"
