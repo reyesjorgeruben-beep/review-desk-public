@@ -3,6 +3,35 @@ from desk.app import render, history, normalize_comments, links, matched, ticket
 
 
 class AppTests(unittest.TestCase):
+    def test_viewer_outlines_saved_method_and_removed_class_without_mutating_history(self):
+        from desk.app import viewer_data
+        method = dict(kind="method", name="Record.run", path="model.py", before="", after=(
+            "    async def run(self, data):\n"
+            "        batch = prepare(data)\n"
+            "        if batch:\n"
+            "            return await self.fit(batch)"))
+        removed = dict(kind="class", name="Old", path="model.py", after="",
+                       before="class Old:\n    size: int\n    def get(self): return self.size")
+        units = viewer_data({"rounds":[{"units":[method,removed]}]})["rounds"][0]["units"]
+        inputs, assignment, branch = units[0]["outline"]
+        self.assertEqual(inputs["label"], "self, data")
+        self.assertEqual(assignment["children"][0]["label"], "prepare")
+        self.assertEqual((branch["kind"],branch["start"],branch["end"]), ("Condition",3,4))
+        self.assertEqual(branch["children"][0]["children"][0]["label"], "fit")
+        self.assertEqual(units[1]["outline"][1]["label"], "get")
+        self.assertNotIn("outline", method)
+
+    def test_guidance_requests_one_hint_for_a_class_and_its_fields(self):
+        from desk.app import guidance_units
+        cls = dict(kind="class", name="Record", id="a", path="model.py", group="model",
+                   change="new", before="", after="class Record:\n    size: int", role="Data",
+                   score=dict(pin=0, combined=3))
+        field = dict(cls, kind="field", name="Record.size", id="b", after="    size: int")
+        snap = dict(units=[field,cls])
+        self.assertEqual(guidance_units(snap), [cls])
+        cls["annotation"] = dict(summary="A record now includes its size.")
+        self.assertEqual(guidance_units(snap), [])
+
     def test_recover_comment_coordinates_without_future_text(self):
         from desk.app import viewer_data
         old = dict(id="1",commit="sha",line=None,body="original")

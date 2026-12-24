@@ -1,0 +1,19 @@
+# Copy to the private review output folder as profile.toml.
+[[rules]]
+path = ["src/orders/*"]
+component = "Checkout"
+
+[[rules]]
+stem = ["totals", "test_totals"]
+group = "Order totals"
+
+[[rules]]
+in_group = ["Order totals"]
+role = ["Core"]
+name = ["*calculate_total"]
+risk = 3
+importance = 1
+human = 2
+reason = "Changes the amount charged"
+check = "Compare totals before and after applying a discount."
+expect = "A discount cannot produce a negative charge."

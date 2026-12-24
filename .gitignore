@@ -11,6 +11,7 @@ index.html
 *-progress.json
 answers.json
 profile.toml
+!examples/profile.toml
 .env
 .env.*
 *.pem
