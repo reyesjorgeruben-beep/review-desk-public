@@ -5,10 +5,30 @@ import hashlib
 import io
 import json
 import tokenize
-from collections import defaultdict
+from collections import defaultdict, deque
 from pathlib import PurePosixPath
 
 from .extract import _syntax, blobs, git
+
+RUNTIME = {"call", "construct", "read", "write", "calls", "construction", "runtime"}
+REACH_LIMIT = 512
+
+
+def _reach(graph, root):
+    """Count indirect symbols once, even through cycles and converging paths."""
+    direct = graph.get(root, ())
+    seen = {root, *direct}
+    queue = deque(direct)
+    extra = 0
+    while queue:
+        for target in graph.get(queue.popleft(), ()):
+            if target not in seen:
+                seen.add(target)
+                extra += 1
+                if extra == REACH_LIMIT:
+                    return extra
+                queue.append(target)
+    return extra
 
 
 def _digest(value):
@@ -33,14 +53,74 @@ def _parse(raw):
         return None
 
 
+def block_outline(unit):
+    """Describe syntax inside a saved definition, using relative source lines."""
+    if unit["kind"] not in {"class", "function", "method", "constant", "field", "alias"}:
+        return []
+    source = unit.get("after") or unit.get("before")
+    if not source or not unit["path"].endswith((".py", ".pyi")):
+        return []
+    # An indented method may contain multiline strings with unindented lines.
+    wrapped = source.startswith((" ", "\t"))
+    scopes = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
+    kinds = {ast.Assign: "Assignment", ast.AnnAssign: "Declaration", ast.AugAssign: "Update",
+             ast.If: "Condition", ast.For: "Loop", ast.AsyncFor: "Loop", ast.While: "Loop",
+             ast.ImportFrom: "Import", ast.Expr: "Expression", ast.ExceptHandler: "Except"}
+
+    def part(node, kind, label="", children=None):
+        row = dict(kind=kind, start=node.lineno-wrapped, end=node.end_lineno-wrapped)
+        if label:
+            row["label"] = label
+        if children:
+            row["children"] = children
+        return row
+
+    def elements(node, depth=0):
+        if isinstance(node, scopes):
+            yield part(node, "Class" if isinstance(node, ast.ClassDef) else "Function", node.name)
+            return
+        if isinstance(node, ast.Expr) and isinstance(node.value, ast.Call):
+            node = node.value
+        if isinstance(node, (ast.stmt, ast.Call, ast.ExceptHandler)):
+            label = ""
+            if isinstance(node, ast.Call):
+                label = getattr(node.func, "id", None) or getattr(node.func, "attr", "")
+            children = [] if depth >= 3 else [
+                item for child in ast.iter_child_nodes(node) for item in elements(child, depth+1)]
+            yield part(node, kinds.get(type(node), type(node).__name__), label, children)
+        else:
+            for child in ast.iter_child_nodes(node):
+                yield from elements(child, depth)
+
+    try:
+        body = ast.parse(("if True:\n" if wrapped else "") + source).body
+        if wrapped:
+            body = body[0].body
+        result = []
+        if len(body) == 1 and isinstance(body[0], scopes):
+            root = body[0]
+            if not isinstance(root, ast.ClassDef):
+                args = root.args
+                params = [a for a in (*args.posonlyargs, *args.args, args.vararg,
+                                      *args.kwonlyargs, args.kwarg) if a]
+                if params:
+                    result.append(dict(kind="Inputs", label=", ".join(a.arg for a in params),
+                                       start=params[0].lineno-wrapped, end=params[-1].end_lineno-wrapped))
+            body = root.body[1:] if ast.get_docstring(root, clean=False) is not None else root.body
+        return result + [item for stmt in body for item in elements(stmt)]
+    except (SyntaxError, ValueError, RecursionError):
+        # Older snapshots may use a newer grammar. The viewer can show source lines.
+        return []
+
+
 def _join(*parts):
     return ".".join(p for p in parts if p)
 
 
-def _is_test(path):
-    p = PurePosixPath(path)
+def is_test(path):
+    p = PurePosixPath(path.lower())
     return ("tests" in p.parts or "test" in p.parts or
-            p.name.startswith("test_") or p.name.endswith("_test.py"))
+            p.stem.startswith("test_") or p.stem.endswith(("_test", ".test", ".spec")))
 
 
 class _Index(ast.NodeVisitor):
@@ -49,9 +129,12 @@ class _Index(ast.NodeVisitor):
         self.methods = defaultdict(list)
         self.exports = {}
         self.events = []
+        self.test_paths = set()
 
     def scan(self, path, tree, lines):
         self.path, self.lines = path, lines
+        if is_test(path):
+            self.test_paths.add(path)
         parts = path.removeprefix("src/").rsplit(".", 1)[0].split("/")
         self.package = parts[:-1]
         self.module = ".".join(self.package if parts[-1] == "__init__" else parts)
@@ -78,7 +161,7 @@ class _Index(ast.NodeVisitor):
 
     def emit(self, key, node, kind, call=None, dynamic=None):
         if key or dynamic:
-            self.events.append((self.path, self.owner or "<module>", node.lineno,
+            self.events.append((self.path, self.owner or "<module>", node.lineno, node.col_offset,
                                 key, "type" if self.in_type else kind, call, dynamic))
 
     def visit_Import(self, node):
@@ -221,19 +304,25 @@ def _contract(node, construction):
 
 def _connect(index, side, units, parts):
     digests, seen = {}, set()
-    for path, owner, line, key, kind, call, dynamic in index.events:
+    callers, dependencies = defaultdict(set), defaultdict(set)
+    for path, owner, line, column, key, kind, call, dynamic in index.events:
         source = units.get((path, owner))
         candidates = index.candidates(key, dynamic)
         uncertain = bool(dynamic) or len(candidates) > 1
         for dest, name, node, lines in candidates:
             target = units.get((dest, name))
+            # Keep unchanged intermediate symbols in the graph, not in the report.
+            if (not uncertain and kind in RUNTIME and (path, owner) != (dest, name)
+                    and path not in index.test_paths and dest not in index.test_paths):
+                callers[dest, name].add((path, owner))
+                dependencies[path, owner].add((dest, name))
             if source is target:
                 continue
             relation = "construct" if kind == "call" and isinstance(node, ast.ClassDef) else kind
             if target:
-                target["uses"].append(dict(path=path, name=owner, line=line, kind=relation,
+                target["uses"].append(dict(path=path, name=owner, line=line, column=column, kind=relation,
                                            side=side, uncertain=uncertain))
-                if call and not uncertain and kind == "call" and not _is_test(path):
+                if call and not uncertain and kind == "call" and path not in index.test_paths:
                     reason = f"{side} caller {path} · {owner}"
                     parts[target["id"]][reason].append(_digest(ast.dump(call)))
             if not source:
@@ -257,6 +346,11 @@ def _connect(index, side, units, parts):
                     digests[contract] = _contract(*contract)
                 reason = f"{side} {relation} {dest} · {name}"
                 parts[source["id"]][reason].append(digests[contract])
+    for root, unit in units.items():
+        if side == ("base" if unit.get("change") == "removed" else "head"):
+            unit["runtimeReach"] = dict(indirectCallers=_reach(callers, root),
+                                        dependencies=len(dependencies.get(root, ())),
+                                        indirectDependencies=_reach(dependencies, root))
 
 
 def enrich(repo: str, snapshot: dict) -> None:

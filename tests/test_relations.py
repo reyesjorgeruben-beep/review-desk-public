@@ -32,6 +32,66 @@ class RelationsTest(unittest.TestCase):
         enrich(str(self.repo), dict(base=self.base, head=head, files=[], units=units))
         return units
 
+    def test_reach_follows_unchanged_symbols_once_across_diamonds_and_cycles(self):
+        head = self.tree(**{
+            "calc.py": (
+                "def shared(): return root()\n"
+                "def left(): return shared()\n"
+                "def right(): return shared()\n"
+                "def root(): return left() + right()\n"
+                "def use(): return root() + root()\n"
+                "def run(): return use()\n"),
+            "test_calc.py": (
+                "from calc import root\n"
+                "def test_result(): assert root() == root()\n"
+                "class TestCalc:\n    def test_case(self): assert root()\n"
+                "def helper(): root()\n"),
+        })
+        root, = self.index(head, ("calc.py", "root"))
+        self.assertEqual(root["runtimeReach"], dict(indirectCallers=3, dependencies=2, indirectDependencies=1))
+        from desk.triage import prepare
+        root.update(kind="function",change="new",before="",after="def root(): return left() + right()",
+                    fingerprint="new")
+        prepare(dict(units=[root]),None,{})
+        reasons = " ".join(root["score"]["reasons"])
+        self.assertIn("use sites: 3 · Direct consumers: 2 · Indirect consumers: 3",reasons)
+        self.assertIn("test cases: 2 ",reasons)
+
+    def test_removed_definition_uses_its_former_tree(self):
+        from desk.relations import enrich
+        base = self.tree(**{"x.py":"def gone(): pass\ndef use(): gone()\ndef run(): use()\n"})
+        head = self.tree(**{"x.py":"def use(): pass\ndef run(): use()\n"})
+        gone = dict(id="g",name="gone",path="x.py",change="removed")
+        enrich(self.repo,dict(base=base,head=head,files=[],units=[gone]))
+        self.assertEqual(gone["runtimeReach"]["indirectCallers"],1)
+
+    def test_test_counts_do_not_change_review_groups_or_add_unchanged_tests(self):
+        from desk.app import viewer_data
+        from desk.triage import prepare
+        head = self.tree(**{
+            "calc.py": "def total(): return 2\n",
+            "tests/test_orders.py": (
+                "from calc import total\n"
+                "class TestOrders:\n"
+                "    expected = 2\n"
+                "    def test_total(self): assert total() == total() == self.expected\n"
+                "    def test_positive(self): assert total() > 0\n"),
+        })
+        units = self.index(head, ("calc.py", "total"), ("tests/test_orders.py", "TestOrders"),
+                           ("tests/test_orders.py", "TestOrders.expected"),
+                           ("tests/test_orders.py", "TestOrders.test_total"))
+        for u, kind, code in zip(units, ["function", "class", "field", "method"],
+                                 ["def total(): return 2", "class TestOrders: pass",
+                                  "    expected = 2", "    def test_total(self): assert total() == total() == self.expected"]):
+            u.update(kind=kind, change="modified", before="", after=code, fingerprint=u["id"])
+        snapshot = dict(units=units)
+        prepare(snapshot, None, {})
+        rows = viewer_data({"rounds": [snapshot]})["rounds"][0]["units"]
+        self.assertEqual([u["name"] for u in rows], ["total", "TestOrders", "TestOrders.expected", "TestOrders.test_total"])
+        self.assertEqual(rows[-1]["group"], rows[0]["group"])
+        self.assertFalse(any("declaration" in u for u in rows[1:]))
+        self.assertIn("test cases: 2 ", " ".join(rows[0]["score"]["reasons"]))
+
     def test_import_aliases_distinguish_duplicate_definitions_and_shadowing(self):
         head = self.tree(**{
             "src/p/m.py": "def run(): return 10\n",

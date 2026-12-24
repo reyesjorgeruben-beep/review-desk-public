@@ -34,6 +34,8 @@ class ExtractionTests(unittest.TestCase):
         (root / "guide.md").write_bytes(b"old\n")
         (root / "mode.txt").write_bytes(b"same\n")
         (root / "ending.txt").write_bytes(b"same")
+        models = root / "models.py"
+        models.write_text("class Existing:\n    old: int\n", encoding="utf8")
 
         def settings(testing, production, prefix=""):
             # The second fixture deliberately repeats the entire three-line
@@ -70,6 +72,16 @@ class ExtractionTests(unittest.TestCase):
             "        return nested()\n"
         )
         code.write_text(source, encoding="utf8")
+        models.write_text(
+            "class Existing:\n    new: str\n"
+            "@register\n"
+            "class Record(TypedDict):\n"
+            '    """Fields in a record."""\n\n'
+            "    title: str\n    count: int\n    enabled: bool\n"
+            "    class Details:\n        LIMIT = 2\n"
+            "    def update(self):\n        self.value = 1\n        cls.flag = True\n",
+            encoding="utf8",
+        )
         cls.head = save()
         code.write_text("# offset\n" + source.replace("return 7", "return 8"), encoding="utf8")
         settings("false", "true")
@@ -80,6 +92,22 @@ class ExtractionTests(unittest.TestCase):
         cls.shifted_head = save()
         code.write_text("not committed", encoding="utf8")
         cls.snapshot = extract(cls.repo, cls.base, cls.head)
+
+    def test_viewer_groups_class_declarations_without_reassigning_lines(self):
+        from desk.app import viewer_data
+        view = viewer_data({"rounds": [self.snapshot]})["rounds"][0]
+        units = {u["id"]: u for u in view["units"] if u["path"] == "models.py"}
+        self.assertEqual({u["name"]: u.get("declaration") for u in units.values()}, {
+            "Existing.old": "Existing", "Existing.new": "Existing",
+            "Record": "Record", "Record.title": "Record", "Record.count": "Record",
+            "Record.enabled": "Record", "Record.Details": "Record.Details",
+            "Record.Details.LIMIT": "Record.Details", "Record.update": None,
+            "Record.value": None, "Record.flag": None,
+        })
+        lines = next(f["lines"] for f in view["files"] if f["path"] == "models.py")
+        owners = [units[l["unit"]]["name"] for l in lines if l["op"] == "+"]
+        self.assertEqual(owners[1:8], ["Record"] * 4 + ["Record.title", "Record.count", "Record.enabled"])
+        self.assertFalse(any("declaration" in u for u in self.snapshot["units"]))
 
     def test_ownership_matches_both_git_sides(self):
         owners = {u["id"]: u for u in self.snapshot["units"]}
